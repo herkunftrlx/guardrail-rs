@@ -1,0 +1,26 @@
+[package]
+name = "guardrail-rs"
+version = "0.1.0"
+edition = "2024"
+authors = ["Deniz Ilgaz <herkunftrlx>"]
+description = "Local LLM firewall, secret/PII redactor, prompt injection scorer, and HTTP proxy in pure Rust."
+license = "MIT"
+repository = "https://github.com/herkunftrlx/guardrail-rs"
+
+[lib]
+name = "guardrail_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "guardrail-rs"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1.13"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

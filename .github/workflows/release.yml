@@ -1,0 +1,110 @@
+name: Windows Taşınabilir İkiliyi Derle ve Yayınla
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Test, Clippy ve Taşınabilir EXE Derleme
+    runs-on: windows-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Rust Stable araç zincirini ve Clippy bileşenini kur
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Birim test paketini çalıştır
+        run: cargo test --locked
+
+      - name: Clippy statik analizini çalıştır
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Optimize edilmiş Release ikilisini derle
+        run: cargo build --release --locked
+
+      - name: Taşınabilir arşivi paketle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/guardrail-rs.exe dist/guardrail-rs.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item LICENSE dist/LICENSE
+          Compress-Archive -Path dist/* -DestinationPath guardrail-rs-windows-x64.zip -Force
+
+      - name: SHA-256 özetlerini hesapla
+        id: checksums
+        shell: pwsh
+        run: |
+          $exeHash = (Get-FileHash "target/release/guardrail-rs.exe" -Algorithm SHA256).Hash.ToUpperInvariant()
+          $zipHash = (Get-FileHash "guardrail-rs-windows-x64.zip" -Algorithm SHA256).Hash.ToUpperInvariant()
+          $content = "$exeHash  guardrail-rs.exe`n$zipHash  guardrail-rs-windows-x64.zip`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "SHA256SUMS.txt"), $content, [System.Text.UTF8Encoding]::new($false))
+          "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "guardrail-rs.exe SHA-256: $exeHash"
+          Write-Host "guardrail-rs-windows-x64.zip SHA-256: $zipHash"
+
+      - name: Derleme Kanıtı (Build Provenance) oluştur
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            target/release/guardrail-rs.exe
+            guardrail-rs-windows-x64.zip
+
+      - name: Derleme çıktılarını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: guardrail-rs-windows-x64
+          path: |
+            target/release/guardrail-rs.exe
+            guardrail-rs-windows-x64.zip
+            SHA256SUMS.txt
+
+      - name: GitHub Sürümü (Release) oluştur veya güncelle
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
+          name: "guardrail-rs ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }} — Yerel LLM Güvenlik Duvarı & Prompt Denetleyici (Windows x64)"
+          body: |
+            ### guardrail-rs (Taşınabilir Windows x64)
+            - **Sır ve PII Maskeleme:** AWS, GitHub, Anthropic, OpenAI, Google, Slack anahtarları, JWT, özel anahtar blokları, e-posta, Luhn doğrulamalı kredi kartı, mod-97 doğrulamalı IBAN, KVKK/PII kimlik numarası gizleme (`[REDACTED:national_id]`) ve Windows kullanıcı yolu (`[REDACTED:user]`).
+            - **Prompt Injection Skorlama:** EN/TR/RU/DE enjeksiyon kalıpları, rol taklidi belirteçleri, görünmez/bidi karakterler, uzun Base64 blokları ve aciliyet+yetki sinyalleri.
+            - **Yerel HTTP/1.1 Proxy:** `std::net` tabanlı, `http://` üst akışlara (LM Studio/Ollama) yönelik SSE akış uyumlu maskeleme ve engelleme (`--mode warn|block`).
+
+            ### SHA-256 Doğrulama
+            GitHub Actions (`windows-latest`) üzerinde `cargo test --locked` ve `cargo clippy --all-targets --locked -- -D warnings` adımlarından geçerek kaynak koddan derlenmiş ve Build Provenance Attestation ile imzalanmıştır.
+
+            | Dosya | SHA-256 |
+            |---|---|
+            | `guardrail-rs.exe` | `${{ steps.checksums.outputs.exe_sha256 }}` |
+            | `guardrail-rs-windows-x64.zip` | `${{ steps.checksums.outputs.zip_sha256 }}` |
+
+            ```powershell
+            Get-FileHash .\guardrail-rs.exe -Algorithm SHA256
+            gh attestation verify .\guardrail-rs.exe --repo ${{ github.repository }}
+            ```
+          files: |
+            target/release/guardrail-rs.exe
+            guardrail-rs-windows-x64.zip
+            SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
