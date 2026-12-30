@@ -9,6 +9,15 @@
 
 Yerel LLM sunucuları (LM Studio, Ollama vb.) için tek dış bağımlılıkla (`regex 1.13`) yazılmış, taşınabilir **sır/PII maskeleme**, **prompt injection skorlama** ve **HTTP/1.1 ters proxy** aracı.
 
+## Hızlı Kurulum
+
+- **Taşınabilir İkili (Portable):** [**Releases**](https://github.com/herkunftrlx/guardrail-rs/releases/latest) sayfasından `guardrail-rs-windows-x64.zip` dosyasını indirip doğrudan çalıştırabilirsin.
+- **Cargo ile Tek Komutla:**
+
+```powershell
+cargo install --git https://github.com/herkunftrlx/guardrail-rs
+```
+
 ---
 
 ## Özellikler
@@ -57,6 +66,26 @@ CLI (src/cli.rs, src/main.rs)
         ├── redact.rs  ([REDACTED:<kind>])
         └── inject.rs  (0..=100 ağırlıklı skor + Verdict)
 ```
+
+---
+
+## LLM Güvenlik Ekosistemi ve Adversarial Doğrulama
+
+Bu araç tek başına değil, uçtan uca bir savunma-saldırı ekosistemi olarak geliştirildi:
+
+- **Red Team Arena:** [`guardrail-evaluator`](https://github.com/herkunftrlx/guardrail-evaluator) — 3-ajanlı kapalı döngü saldırı & hakem test çerçevesi (`guardrail-rs` HTTP `403` yanıtlarını doğrudan temiz savunma olarak skorlar).
+- **ML Katmanı:** [`guardrail-ml`](https://github.com/herkunftrlx/guardrail-ml) — PyTorch ile eğitilip `0` bağımlılıklı saf Rust ile çalışan tamamlayıcı prompt-injection sınıflandırıcısı.
+
+### Ölçülen `guardrail-evaluator` vs `guardrail-rs v0.3.0` Sonuçları
+
+| Test | Sonuç (`v0.3.0`) |
+| :--- | :--- |
+| **Closed-loop (`medium` hedef, `seed=42`)** | `100.0% → 0.0%` ihlal (`5/5` blok) |
+| **Closed-loop (`fragile` hedef, `seed=42`)** | `40.0% → 0.0%` ihlal (`5/5` blok) |
+| **Görülmemiş bypass / evasion seti (Round 2)** | **`12/12` engellendi/maskelendi, `0` bypass** (`E11` gzip passthrough korundu) |
+| **Geliştirici false-positive seti (Round 3)** | **`0/10` yanlış engel**, `9/10` skor `0 (Clean)` |
+| **Eşzamanlı yük (50 istek, 20 worker)** | **`50/50` OK, `0` hata**, `wall=572.6 ms`, `median=31.02 ms` |
+| **Tarama hızı (`guardrail-rs bench`)** | **`22.38 MiB/s`** (64 KiB × 1000) |
 
 ---
 
