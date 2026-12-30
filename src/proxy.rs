@@ -120,6 +120,31 @@ fn build_response_headers(
     head.into_bytes()
 }
 
+fn write_http_chunk(client: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let chunk_header = format!("{:x}\r\n", data.len());
+    client
+        .write_all(chunk_header.as_bytes())
+        .and_then(|()| client.write_all(data))
+        .and_then(|()| client.write_all(b"\r\n"))
+        .map_err(|e| format!("failed writing chunk: {e}"))?;
+    let _ = client.flush();
+    Ok(())
+}
+
+fn redact_bytes(data: &[u8], total_redactions: &mut usize) -> Vec<u8> {
+    match std::str::from_utf8(data) {
+        Ok(text) => {
+            let red = redact::redact(text);
+            *total_redactions += red.count;
+            red.text.into_bytes()
+        }
+        Err(_) => data.to_vec(),
+    }
+}
+
 fn forward_redacted_response(upstream: &mut TcpStream, client: &mut TcpStream) -> Result<usize, String> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -224,19 +249,126 @@ fn forward_redacted_response(upstream: &mut TcpStream, client: &mut TcpStream) -
     let mut total_redactions = 0usize;
 
     if is_chunked {
-        let out_head = build_response_headers(status_line, &headers, None, true);
-        client
-            .write_all(&out_head)
-            .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
-        let _ = client.flush();
-
         let mut line_buf = Vec::new();
+        if is_sse {
+            const MAX_SSE_PENDING_BYTES: usize = 256 * 1024;
+            const SSE_OVERLAP_BYTES: usize = 256;
+
+            let out_head = build_response_headers(status_line, &headers, None, true);
+            client
+                .write_all(&out_head)
+                .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
+            let _ = client.flush();
+
+            let mut pending = Vec::new();
+            loop {
+                line_buf.clear();
+                let n = reader
+                    .read_until(b'\n', &mut line_buf)
+                    .map_err(|e| format!("failed reading chunk size line: {e}"))?;
+                if n == 0 {
+                    if !pending.is_empty() {
+                        let out_bytes = redact_bytes(&pending, &mut total_redactions);
+                        write_http_chunk(client, &out_bytes)?;
+                    }
+                    break;
+                }
+                let size_line = String::from_utf8_lossy(&line_buf);
+                let hex_part = size_line
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                    if !pending.is_empty() {
+                        write_http_chunk(client, &pending)?;
+                        pending.clear();
+                    }
+                    client
+                        .write_all(&line_buf)
+                        .map_err(|e| format!("failed forwarding invalid chunk line: {e}"))?;
+                    io::copy(&mut reader, client)
+                        .map_err(|e| format!("failed streaming remainder of response: {e}"))?;
+                    break;
+                };
+                if chunk_len == 0 {
+                    loop {
+                        line_buf.clear();
+                        let tn = reader
+                            .read_until(b'\n', &mut line_buf)
+                            .map_err(|e| format!("failed reading chunk trailer: {e}"))?;
+                        if tn == 0 || line_buf == b"\r\n" || line_buf == b"\n" {
+                            break;
+                        }
+                    }
+                    if !pending.is_empty() {
+                        let out_bytes = redact_bytes(&pending, &mut total_redactions);
+                        write_http_chunk(client, &out_bytes)?;
+                    }
+                    client
+                        .write_all(b"0\r\n\r\n")
+                        .map_err(|e| format!("failed writing terminating chunk: {e}"))?;
+                    let _ = client.flush();
+                    break;
+                }
+                if chunk_len > MAX_BODY_BYTES {
+                    return Err(String::from("upstream chunk exceeds maximum allowed size"));
+                }
+
+                let mut data = vec![0u8; chunk_len];
+                reader
+                    .read_exact(&mut data)
+                    .map_err(|e| format!("failed reading chunk payload: {e}"))?;
+                let mut crlf = [0u8; 1];
+                let read_end = reader
+                    .read(&mut crlf)
+                    .map_err(|e| format!("failed reading chunk delimiter: {e}"))?;
+                if read_end == 1 && crlf[0] == b'\r' {
+                    let mut lf = [0u8; 1];
+                    let _ = reader.read(&mut lf);
+                }
+
+                pending.extend_from_slice(&data);
+                if let Some(nl_pos) = pending.iter().rposition(|&b| b == b'\n') {
+                    let out_bytes = redact_bytes(&pending[..=nl_pos], &mut total_redactions);
+                    write_http_chunk(client, &out_bytes)?;
+                    pending.drain(..=nl_pos);
+                } else if pending.len() > MAX_SSE_PENDING_BYTES {
+                    let mut split = pending.len() - SSE_OVERLAP_BYTES;
+                    while split > 0 && (pending[split] & 0xC0) == 0x80 {
+                        split -= 1;
+                    }
+                    if split > 0 {
+                        let out_bytes = redact_bytes(&pending[..split], &mut total_redactions);
+                        write_http_chunk(client, &out_bytes)?;
+                        pending.drain(..split);
+                    }
+                }
+            }
+            return Ok(total_redactions);
+        }
+
+        // Non-SSE chunked response: buffer up to MAX_BODY_BYTES so secrets split across
+        // arbitrary chunk boundaries are redacted cleanly before forwarding.
+        let mut body = Vec::new();
+        let mut passthrough = false;
+
         loop {
             line_buf.clear();
             let n = reader
                 .read_until(b'\n', &mut line_buf)
                 .map_err(|e| format!("failed reading chunk size line: {e}"))?;
             if n == 0 {
+                if !passthrough {
+                    let out_head = build_response_headers(status_line, &headers, None, true);
+                    client
+                        .write_all(&out_head)
+                        .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
+                    let _ = client.flush();
+                    let out_bytes = redact_bytes(&body, &mut total_redactions);
+                    write_http_chunk(client, &out_bytes)?;
+                }
                 break;
             }
             let size_line = String::from_utf8_lossy(&line_buf);
@@ -247,6 +379,15 @@ fn forward_redacted_response(upstream: &mut TcpStream, client: &mut TcpStream) -
                 .unwrap_or("")
                 .trim();
             let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                if !passthrough {
+                    let out_head = build_response_headers(status_line, &headers, None, true);
+                    client
+                        .write_all(&out_head)
+                        .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
+                    let _ = client.flush();
+                    write_http_chunk(client, &body)?;
+                    body.clear();
+                }
                 client
                     .write_all(&line_buf)
                     .map_err(|e| format!("failed forwarding invalid chunk line: {e}"))?;
@@ -263,6 +404,15 @@ fn forward_redacted_response(upstream: &mut TcpStream, client: &mut TcpStream) -
                     if tn == 0 || line_buf == b"\r\n" || line_buf == b"\n" {
                         break;
                     }
+                }
+                if !passthrough {
+                    let out_head = build_response_headers(status_line, &headers, None, true);
+                    client
+                        .write_all(&out_head)
+                        .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
+                    let _ = client.flush();
+                    let out_bytes = redact_bytes(&body, &mut total_redactions);
+                    write_http_chunk(client, &out_bytes)?;
                 }
                 client
                     .write_all(b"0\r\n\r\n")
@@ -287,22 +437,21 @@ fn forward_redacted_response(upstream: &mut TcpStream, client: &mut TcpStream) -
                 let _ = reader.read(&mut lf);
             }
 
-            let out_bytes = match std::str::from_utf8(&data) {
-                Ok(text) => {
-                    let red = redact::redact(text);
-                    total_redactions += red.count;
-                    red.text.into_bytes()
+            if !passthrough && body.len().saturating_add(chunk_len) <= MAX_BODY_BYTES {
+                body.extend_from_slice(&data);
+            } else {
+                if !passthrough {
+                    let out_head = build_response_headers(status_line, &headers, None, true);
+                    client
+                        .write_all(&out_head)
+                        .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
+                    let _ = client.flush();
+                    write_http_chunk(client, &body)?;
+                    body.clear();
+                    passthrough = true;
                 }
-                Err(_) => data,
-            };
-
-            let chunk_header = format!("{:x}\r\n", out_bytes.len());
-            client
-                .write_all(chunk_header.as_bytes())
-                .and_then(|()| client.write_all(&out_bytes))
-                .and_then(|()| client.write_all(b"\r\n"))
-                .map_err(|e| format!("failed writing redacted chunk: {e}"))?;
-            let _ = client.flush();
+                write_http_chunk(client, &data)?;
+            }
         }
         return Ok(total_redactions);
     }

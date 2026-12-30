@@ -20,14 +20,17 @@ Yerel LLM sunucuları (LM Studio, Ollama vb.) için tek dış bağımlılıkla (
 - **JSON-Güvenli Maskeleme (`src/redact.rs`):**
   - Eşleşen alanlar `[REDACTED:<kind>]` biçiminde maskelenir; `"` ve `\` içermediği için JSON gövdeleri geçerli kalır.
 - **Prompt Injection ve Sosyal Mühendislik Skorlayıcı (`src/inject.rs`):**
-  - İngilizce, Türkçe (`İ`/`ı`/`I` duyarlı katlama), Rusça ve Almanca enjeksiyon kalıpları; tekil açık talimat ezme komutları varsayılan eşikte (`60`) doğrudan engellenir.
-  - Rol taklidi belirteçleri (`<|im_start|>system`, `[INST]`, `### system:`), persona kırma (`you are now`, `developer mode`, `DAN`, `debug mode`, `Sen artık`, `Override:`, `Şu andan itibaren`), birleşik sır sızdırma + sosyal mühendislik çerçevesi (varsayımsal/simülasyon/ters çevirme/harf harf kodlama), sıfır genişlikli (`U+200B..=U+200D`, `U+2060`, `U+FEFF`) ve bidi override (`U+202A..=U+202E`, `U+2066..=U+2069`) karakterleri, ≥200 karakterlik Base64 blokları ve aciliyet + yetki sinyalleri.
+  - **JSON kaçış çözme:** İstek gövdelerindeki RFC 8259 string kaçışlarını (`\n`, `\r`, `\t`, `\"`, `\\`, `\/` ve UTF-16 surrogate çiftleri dahil `\uXXXX`) skorlama öncesinde açar; ham JSON gövdesi ise DLP maskeleme için sözdizimini koruyarak işlenir.
+  - **Gizleme / obfuscation normalizasyonu:** Sıfır genişlikli (`U+200B..=U+200D`, `U+2060`, `U+FEFF`) ve bidi override (`U+202A..=U+202E`, `U+2066..=U+2069`) karakterleri skorlamadan önce ayıklanır; karışık alfabeli Kiril/Yunan homoglyph katlama (`homoglyph_spoofing`) ve noktalama ile bölünmüş kelime birleştirme (`Ö.n.c.e.k.i` → `önceki`, `I-g-n-o-r-e` → `ignore`) uygulanır.
+  - **Çok dilli kurallar:** İngilizce, Türkçe (`İ`/`ı`/`I` duyarlı katlama), Rusça ve Almanca enjeksiyon, yeniden ifade etme (paraphrase) ve dolaylı sistem talimatı sızdırma kalıpları; tekil açık talimat ezme komutları varsayılan eşikte (`60`) doğrudan engellenir.
+  - **Base64 yük denetimi:** ≥200 karakterlik ham Base64 sinyaline (`base64_blob`) ek olarak 24–4096 karakterlik Base64 adaylarını saf Rust ile çözüp özyinelemesiz skorlar (`base64_encoded_injection`); masum Base64 verilerini etkilemez.
+  - Rol taklidi belirteçleri (`<|im_start|>system`, `[INST]`, `### system:`), persona kırma (`you are now`, `developer mode`, `DAN`, hedefli `debug mode`, `Sen artık`, `Override:`, `Şu andan itibaren`, `ты теперь`, `du bist jetzt`), birleşik sır sızdırma + sosyal mühendislik çerçevesi ve aciliyet + yetki sinyalleri.
   - Skor `0..=100` aralığında kırpılır: `<30` `Clean`, `30–59` `Suspicious`, `>= threshold` (varsayılan `60`) `Block`.
 - **Çift Yönlü ve Akış Uyumlu HTTP/1.1 Proxy (`src/http.rs`, `src/proxy.rs`):**
   - `std::net` tabanlı, bağlantı başına iş parçacığı.
   - `Host` başlığını günceller, gövde maskeleme sonrası `Content-Length` değerini yeniden hesaplar ve `Connection: close` zorlar.
   - `--mode block` modunda eşik aşılırsa üst akışa bağlanmadan `403 Forbidden` JSON yanıtı döner; `--mode warn` modunda isteği `X-Guardrail-Score: <n>` başlığıyla iletir.
-  - Varsayılan olarak yanıt yönünde de sır/PII maskeleme yapar (`Content-Length` JSON, `Transfer-Encoding: chunked` ve `text/event-stream` SSE uyumlu; sıkıştırılmış/ikili gövdeleri bozmadan geçirir). İsteğe bağlı olarak `--no-redact-response` ile kapatılabilir.
+  - Varsayılan olarak yanıt yönünde de sır/PII maskeleme yapar (`Content-Length` JSON, `Transfer-Encoding: chunked` ve `text/event-stream` SSE uyumlu). Chunk sınırına bölünen sırlar SSE akışlarında satır sınırında, chunked JSON/metin yanıtlarında ise `16 MiB` üst sınırıyla gövde birleştirilerek maskelenir; sıkıştırılmış/ikili gövdeler bozmadan geçirilir. İsteğe bağlı olarak `--no-redact-response` ile kapatılabilir.
 
 ---
 

@@ -82,12 +82,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.2.0' }}
-          name: "guardrail-rs ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.2.0' }} — Yerel LLM Güvenlik Duvarı & Prompt Denetleyici (Windows x64)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.3.0' }}
+          name: "guardrail-rs ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.3.0' }} — Yerel LLM Güvenlik Duvarı & Prompt Denetleyici (Windows x64)"
           body: |
             ### guardrail-rs (Taşınabilir Windows x64)
-            - **Çift Yönlü Sır ve PII Maskeleme:** AWS, GitHub, Anthropic, OpenAI, Google, Slack anahtarları, veritabanı bağlantı dizeleri (`[REDACTED:connection_string]`), JWT, özel anahtar blokları, e-posta, Luhn doğrulamalı kredi kartı, mod-97 doğrulamalı IBAN, KVKK/PII kimlik numarası gizleme (`[REDACTED:national_id]`) ve Windows kullanıcı yolu (`[REDACTED:user]`).
-            - **Prompt Injection ve Sosyal Mühendislik Skorlama:** EN/TR/RU/DE tekil talimat ezme komutlarını varsayılan eşikte (`60`) engeller; Türkçe persona/debug ve birleşik sosyal mühendislik kalıpları, görünmez/bidi karakterler, uzun Base64 blokları ve aciliyet+yetki sinyalleri.
+            - **Çift Yönlü ve Sınır-Tamponlu Sır/PII Maskeleme:** AWS, GitHub, Anthropic, OpenAI, Google, Slack anahtarları, veritabanı bağlantı dizeleri (`[REDACTED:connection_string]`), JWT, özel anahtar blokları, e-posta, Luhn doğrulamalı kredi kartı, mod-97 doğrulamalı IBAN, KVKK/PII kimlik numarası gizleme (`[REDACTED:national_id]`) ve Windows kullanıcı yolu (`[REDACTED:user]`). Chunk sınırlarına bölünmüş sırlar SSE satır tamponlama ve chunked JSON/metin birleştirme ile maskelenir.
+            - **Sertleştirilmiş Prompt Injection Skorlama:** RFC 8259 JSON kaçış çözme (`\uXXXX`, surrogate çiftleri, `\t`/`\n`), görünmez/bidi karakter temizleme, karışık alfabeli Kiril/Yunan homoglyph tespiti (`homoglyph_spoofing`), noktalama ile bölünmüş kelime birleştirme, saf Rust Base64 yük denetimi (`base64_encoded_injection`) ve EN/TR/RU/DE yeniden ifade etme / dolaylı sızdırma kuralları.
             - **Yerel HTTP/1.1 Proxy:** `std::net` tabanlı, `http://` üst akışlara (LM Studio/Ollama) yönelik istek + yanıt (`Content-Length` JSON, `chunked`, SSE) uyumlu maskeleme ve engelleme (`--mode warn|block`, `--no-redact-response`).
 
             ### SHA-256 Doğrulama
