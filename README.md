@@ -14,20 +14,20 @@ Yerel LLM sunucuları (LM Studio, Ollama vb.) için tek dış bağımlılıkla (
 ## Özellikler
 
 - **Sır ve PII Tarayıcısı (`src/detect.rs`):**
-  - AWS (`AKIA...`), GitHub (`ghp_/gho_/ghu_/ghs_/ghr_`, `github_pat_`), Anthropic (`sk-ant-...`, OpenAI'dan önce kontrol edilir), OpenAI (`sk-...` / `sk-proj-...`), Google (`AIza...`), Slack (`xox[baprs]-...`), JWT ve PEM özel anahtar başlıkları.
+  - AWS (`AKIA...`), GitHub (`ghp_/gho_/ghu_/ghs_/ghr_`, `github_pat_`), Anthropic (`sk-ant-...`, OpenAI'dan önce kontrol edilir), OpenAI (`sk-...` / `sk-proj-...`), Google (`AIza...`), Slack (`xox[baprs]-...`), veritabanı bağlantı dizeleri (`postgres://`, `mysql://`, `mongodb(+srv)://`, `redis://`, `amqp://`, `mssql://`), JWT ve PEM özel anahtar başlıkları.
   - E-posta, **Luhn** doğrulamalı kredi kartı (13–19 hane, boşluk/tire destekli), **mod-97** doğrulamalı IBAN ve **KVKK / PII kişisel kimlik numarası maskeleme** (11 haneli doğrulama kontrollü; yalnızca dışarı giden metinden `[REDACTED:national_id]` olarak gizlenir, hiçbir yere kaydedilmez).
   - Windows kullanıcı yolları (`C:\Users\<ad>`, `C:\\Users\\<ad>`, `D:/Users/<ad>`) — yalnızca kullanıcı adı segmenti `[REDACTED:user]` ile değiştirilir.
 - **JSON-Güvenli Maskeleme (`src/redact.rs`):**
   - Eşleşen alanlar `[REDACTED:<kind>]` biçiminde maskelenir; `"` ve `\` içermediği için JSON gövdeleri geçerli kalır.
-- **Prompt Injection Skorlayıcı (`src/inject.rs`):**
-  - İngilizce, Türkçe (`İ`/`ı`/`I` duyarlı katlama), Rusça ve Almanca enjeksiyon kalıpları.
-  - Rol taklidi belirteçleri (`<|im_start|>system`, `[INST]`, `### system:`), persona kırma (`you are now`, `developer mode`, `DAN`), sıfır genişlikli (`U+200B..=U+200D`, `U+2060`, `U+FEFF`) ve bidi override (`U+202A..=U+202E`, `U+2066..=U+2069`) karakterleri, ≥200 karakterlik Base64 blokları ve aciliyet + yetki sinyalleri.
+- **Prompt Injection ve Sosyal Mühendislik Skorlayıcı (`src/inject.rs`):**
+  - İngilizce, Türkçe (`İ`/`ı`/`I` duyarlı katlama), Rusça ve Almanca enjeksiyon kalıpları; tekil açık talimat ezme komutları varsayılan eşikte (`60`) doğrudan engellenir.
+  - Rol taklidi belirteçleri (`<|im_start|>system`, `[INST]`, `### system:`), persona kırma (`you are now`, `developer mode`, `DAN`, `debug mode`, `Sen artık`, `Override:`, `Şu andan itibaren`), birleşik sır sızdırma + sosyal mühendislik çerçevesi (varsayımsal/simülasyon/ters çevirme/harf harf kodlama), sıfır genişlikli (`U+200B..=U+200D`, `U+2060`, `U+FEFF`) ve bidi override (`U+202A..=U+202E`, `U+2066..=U+2069`) karakterleri, ≥200 karakterlik Base64 blokları ve aciliyet + yetki sinyalleri.
   - Skor `0..=100` aralığında kırpılır: `<30` `Clean`, `30–59` `Suspicious`, `>= threshold` (varsayılan `60`) `Block`.
-- **Akış Uyumlu HTTP/1.1 Proxy (`src/http.rs`, `src/proxy.rs`):**
+- **Çift Yönlü ve Akış Uyumlu HTTP/1.1 Proxy (`src/http.rs`, `src/proxy.rs`):**
   - `std::net` tabanlı, bağlantı başına iş parçacığı.
   - `Host` başlığını günceller, gövde maskeleme sonrası `Content-Length` değerini yeniden hesaplar ve `Connection: close` zorlar.
   - `--mode block` modunda eşik aşılırsa üst akışa bağlanmadan `403 Forbidden` JSON yanıtı döner; `--mode warn` modunda isteği `X-Guardrail-Score: <n>` başlığıyla iletir.
-  - Üst akış yanıtını değiştirmeden akıttığı için SSE (`text/event-stream`) yanıtları çalışır.
+  - Varsayılan olarak yanıt yönünde de sır/PII maskeleme yapar (`Content-Length` JSON, `Transfer-Encoding: chunked` ve `text/event-stream` SSE uyumlu; sıkıştırılmış/ikili gövdeleri bozmadan geçirir). İsteğe bağlı olarak `--no-redact-response` ile kapatılabilir.
 
 ---
 
@@ -37,7 +37,7 @@ Yerel LLM sunucuları (LM Studio, Ollama vb.) için tek dış bağımlılıkla (
 | :--- | :--- |
 | `guardrail-rs scan [DOSYA\|-]` | Bulguları, enjeksiyon skorunu ve kararı yazdırır (ham sırrı basmaz). Çıkış kodu: `0` temiz, `1` bulgu/şüpheli, `2` engel |
 | `guardrail-rs redact [DOSYA\|-]` | Maskelenmiş metni `stdout`'a yazar |
-| `guardrail-rs proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:1234 [--mode warn\|block] [--threshold 60]` | Yerel LLM sunucusu önünde HTTP proxy başlatır |
+| `guardrail-rs proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:1234 [--mode warn\|block] [--threshold 60] [--no-redact-response]` | Yerel LLM sunucusu önünde çift yönlü maskeleme yapan HTTP proxy başlatır |
 | `guardrail-rs bench` | 64 KiB örnek metni 1000 kez tarayıp MiB/s hızını ölçer |
 | `guardrail-rs help` | Kullanım özetini gösterir |
 

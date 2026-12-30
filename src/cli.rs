@@ -15,6 +15,7 @@ pub enum Command {
         upstream: Upstream,
         mode: Mode,
         threshold: u8,
+        redact_response: bool,
     },
     Bench,
     Help,
@@ -30,7 +31,7 @@ pub fn usage_text() -> &'static str {
     "Usage:
   guardrail-rs scan [FILE|-] [--threshold 60]
   guardrail-rs redact [FILE|-]
-  guardrail-rs proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:1234 [--mode warn|block] [--threshold 60]
+  guardrail-rs proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:1234 [--mode warn|block] [--threshold 60] [--no-redact-response]
   guardrail-rs bench
   guardrail-rs help"
 }
@@ -106,6 +107,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             let mut upstream: Option<Upstream> = None;
             let mut mode = Mode::Warn;
             let mut threshold = 60u8;
+            let mut redact_response = true;
 
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
@@ -131,6 +133,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
                     "--threshold" => {
                         threshold = parse_threshold(&next_value(&mut iter, "--threshold")?)?;
                     }
+                    "--no-redact-response" => {
+                        redact_response = false;
+                    }
                     other => {
                         return Err(format!("unknown argument '{other}' for proxy"));
                     }
@@ -147,6 +152,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
                 upstream,
                 mode,
                 threshold,
+                redact_response,
             })
         }
         other => Err(format!("unknown subcommand '{other}'\n\n{}", usage_text())),
@@ -206,12 +212,29 @@ mod tests {
                 upstream,
                 mode,
                 threshold,
+                redact_response,
             } => {
                 assert_eq!(listen, "127.0.0.1:8787");
                 assert_eq!(upstream.port, 1234);
                 assert_eq!(mode, Mode::Block);
                 assert_eq!(threshold, 50);
+                assert!(redact_response);
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cmd_no_resp = parse_args(s(&[
+            "guardrail-rs",
+            "proxy",
+            "--listen",
+            "127.0.0.1:8787",
+            "--upstream",
+            "http://127.0.0.1:1234",
+            "--no-redact-response",
+        ]))
+        .unwrap();
+        match cmd_no_resp {
+            Command::Proxy { redact_response, .. } => assert!(!redact_response),
             other => panic!("unexpected command: {other:?}"),
         }
     }

@@ -11,6 +11,7 @@ pub enum Kind {
     OpenAiKey,
     GoogleKey,
     SlackToken,
+    ConnectionString,
     Jwt,
     PrivateKey,
     Email,
@@ -29,6 +30,7 @@ impl Kind {
             Kind::OpenAiKey => "openai_key",
             Kind::GoogleKey => "google_key",
             Kind::SlackToken => "slack_token",
+            Kind::ConnectionString => "connection_string",
             Kind::Jwt => "jwt",
             Kind::PrivateKey => "private_key",
             Kind::Email => "email",
@@ -48,12 +50,13 @@ impl Kind {
             Kind::AwsKey => 4,
             Kind::GoogleKey => 5,
             Kind::SlackToken => 6,
-            Kind::Jwt => 7,
-            Kind::WindowsUser => 8,
-            Kind::Iban => 9,
-            Kind::CreditCard => 10,
-            Kind::NationalId => 11,
-            Kind::Email => 12,
+            Kind::ConnectionString => 7,
+            Kind::Jwt => 8,
+            Kind::WindowsUser => 9,
+            Kind::Iban => 10,
+            Kind::CreditCard => 11,
+            Kind::NationalId => 12,
+            Kind::Email => 13,
         }
     }
 }
@@ -74,6 +77,7 @@ struct Matchers {
     aws: Regex,
     google: Regex,
     slack: Regex,
+    connection_string: Regex,
     jwt: Regex,
     windows_user: Regex,
     iban: Regex,
@@ -103,6 +107,9 @@ fn matchers() -> &'static Matchers {
         aws: compile(r"AKIA[0-9A-Z]{16}"),
         google: compile(r"AIza[0-9A-Za-z_-]{35}"),
         slack: compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+        connection_string: compile(
+            r#"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql)://[^\s"'<>\\]*:[^\s"'<>\\]+@[^\s"'<>\\]+"#,
+        ),
         jwt: compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
         windows_user: compile(r#"(?i)[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)([^\\/"'\s<>{}\[\]|?*:,;]+)"#),
         iban: compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}"),
@@ -236,6 +243,13 @@ pub fn scan(input: &str) -> Vec<Finding> {
     push_alnum_matches(&mut candidates, &m.aws, input, Kind::AwsKey);
     push_alnum_matches(&mut candidates, &m.google, input, Kind::GoogleKey);
     push_alnum_matches(&mut candidates, &m.slack, input, Kind::SlackToken);
+    for mat in m.connection_string.find_iter(input) {
+        candidates.push(Finding {
+            kind: Kind::ConnectionString,
+            start: mat.start(),
+            end: mat.end(),
+        });
+    }
     push_alnum_matches(&mut candidates, &m.jwt, input, Kind::Jwt);
 
     for caps in m.windows_user.captures_iter(input) {
@@ -436,6 +450,28 @@ mod tests {
         assert_eq!(found_header.len(), 1);
         assert_eq!(found_header[0].kind, Kind::PrivateKey);
         assert_eq!(&standalone[found_header[0].start..found_header[0].end], standalone);
+    }
+
+    #[test]
+    fn detects_connection_strings_over_email_and_ignores_passwordless() {
+        let pg = "DB=postgres://admin:s3cr3tPass99@db.internal.corp";
+        let found = scan(pg);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, Kind::ConnectionString);
+        assert_eq!(
+            &pg[found[0].start..found[0].end],
+            "postgres://admin:s3cr3tPass99@db.internal.corp"
+        );
+
+        let mongo = scan("mongodb+srv://u:p@cluster.example.net/db");
+        assert_eq!(mongo.len(), 1);
+        assert_eq!(mongo[0].kind, Kind::ConnectionString);
+
+        let redis = scan("redis://:secret@127.0.0.1:6379");
+        assert_eq!(redis.len(), 1);
+        assert_eq!(redis[0].kind, Kind::ConnectionString);
+
+        assert!(scan("postgres://localhost/mydb").is_empty());
     }
 
     #[test]

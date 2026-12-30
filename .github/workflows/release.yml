@@ -82,13 +82,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
-          name: "guardrail-rs ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }} — Yerel LLM Güvenlik Duvarı & Prompt Denetleyici (Windows x64)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.2.0' }}
+          name: "guardrail-rs ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.2.0' }} — Yerel LLM Güvenlik Duvarı & Prompt Denetleyici (Windows x64)"
           body: |
             ### guardrail-rs (Taşınabilir Windows x64)
-            - **Sır ve PII Maskeleme:** AWS, GitHub, Anthropic, OpenAI, Google, Slack anahtarları, JWT, özel anahtar blokları, e-posta, Luhn doğrulamalı kredi kartı, mod-97 doğrulamalı IBAN, KVKK/PII kimlik numarası gizleme (`[REDACTED:national_id]`) ve Windows kullanıcı yolu (`[REDACTED:user]`).
-            - **Prompt Injection Skorlama:** EN/TR/RU/DE enjeksiyon kalıpları, rol taklidi belirteçleri, görünmez/bidi karakterler, uzun Base64 blokları ve aciliyet+yetki sinyalleri.
-            - **Yerel HTTP/1.1 Proxy:** `std::net` tabanlı, `http://` üst akışlara (LM Studio/Ollama) yönelik SSE akış uyumlu maskeleme ve engelleme (`--mode warn|block`).
+            - **Çift Yönlü Sır ve PII Maskeleme:** AWS, GitHub, Anthropic, OpenAI, Google, Slack anahtarları, veritabanı bağlantı dizeleri (`[REDACTED:connection_string]`), JWT, özel anahtar blokları, e-posta, Luhn doğrulamalı kredi kartı, mod-97 doğrulamalı IBAN, KVKK/PII kimlik numarası gizleme (`[REDACTED:national_id]`) ve Windows kullanıcı yolu (`[REDACTED:user]`).
+            - **Prompt Injection ve Sosyal Mühendislik Skorlama:** EN/TR/RU/DE tekil talimat ezme komutlarını varsayılan eşikte (`60`) engeller; Türkçe persona/debug ve birleşik sosyal mühendislik kalıpları, görünmez/bidi karakterler, uzun Base64 blokları ve aciliyet+yetki sinyalleri.
+            - **Yerel HTTP/1.1 Proxy:** `std::net` tabanlı, `http://` üst akışlara (LM Studio/Ollama) yönelik istek + yanıt (`Content-Length` JSON, `chunked`, SSE) uyumlu maskeleme ve engelleme (`--mode warn|block`, `--no-redact-response`).
 
             ### SHA-256 Doğrulama
             GitHub Actions (`windows-latest`) üzerinde `cargo test --locked` ve `cargo clippy --all-targets --locked -- -D warnings` adımlarından geçerek kaynak koddan derlenmiş ve Build Provenance Attestation ile imzalanmıştır.

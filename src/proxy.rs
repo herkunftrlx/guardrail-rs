@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::Duration;
@@ -6,6 +6,9 @@ use std::time::Duration;
 use crate::http::{HttpError, Upstream, build_upstream_request, json_escape, read_request};
 use crate::inject;
 use crate::redact;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -18,6 +21,7 @@ pub struct ProxyConfig {
     pub upstream: Upstream,
     pub mode: Mode,
     pub threshold: u8,
+    pub redact_response: bool,
 }
 
 pub fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), String> {
@@ -59,6 +63,336 @@ fn write_json_error(
         .map_err(|e| format!("failed to send HTTP error response: {e}"))?;
     let _ = stream.flush();
     Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn is_redactable_content_type(ct: &str) -> bool {
+    let lower = ct.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    lower.contains("text/")
+        || lower.contains("application/json")
+        || lower.contains("application/javascript")
+        || lower.contains("application/xml")
+        || lower.contains("+json")
+        || lower.contains("+xml")
+}
+
+fn status_has_no_body(status_line: &str) -> bool {
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    matches!(code, Some(100..=199 | 204 | 304))
+}
+
+fn build_response_headers(
+    status_line: &str,
+    headers: &[(String, String)],
+    content_length: Option<usize>,
+    keep_chunked: bool,
+) -> Vec<u8> {
+    let mut head = String::with_capacity(256 + headers.len() * 48);
+    head.push_str(status_line);
+    head.push_str("\r\n");
+
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        if !keep_chunked && k.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+
+    if let Some(len) = content_length {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    head.into_bytes()
+}
+
+fn forward_redacted_response(upstream: &mut TcpStream, client: &mut TcpStream) -> Result<usize, String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            client
+                .write_all(&buf)
+                .map_err(|e| format!("failed forwarding upstream headers: {e}"))?;
+            io::copy(upstream, client)
+                .map_err(|e| format!("failed streaming upstream response: {e}"))?;
+            let _ = client.flush();
+            return Ok(0);
+        }
+        let n = upstream
+            .read(&mut chunk)
+            .map_err(|e| format!("failed reading upstream response headers: {e}"))?;
+        if n == 0 {
+            if !buf.is_empty() {
+                client
+                    .write_all(&buf)
+                    .map_err(|e| format!("failed forwarding truncated upstream response: {e}"))?;
+                let _ = client.flush();
+            }
+            return Ok(0);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let Ok(head_str) = std::str::from_utf8(&buf[..header_end]) else {
+        client
+            .write_all(&buf)
+            .map_err(|e| format!("failed forwarding non-UTF8 response headers: {e}"))?;
+        io::copy(upstream, client)
+            .map_err(|e| format!("failed streaming upstream response: {e}"))?;
+        let _ = client.flush();
+        return Ok(0);
+    };
+
+    let mut lines = head_str.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        client
+            .write_all(&buf)
+            .map_err(|e| format!("failed forwarding upstream response: {e}"))?;
+        io::copy(upstream, client)
+            .map_err(|e| format!("failed streaming upstream response: {e}"))?;
+        let _ = client.flush();
+        return Ok(0);
+    };
+
+    let mut headers = Vec::new();
+    let mut is_encoded = false;
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut content_type = "";
+
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            client
+                .write_all(&buf)
+                .map_err(|e| format!("failed forwarding malformed response headers: {e}"))?;
+            io::copy(upstream, client)
+                .map_err(|e| format!("failed streaming upstream response: {e}"))?;
+            let _ = client.flush();
+            return Ok(0);
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-encoding") {
+            let lower = value.to_ascii_lowercase();
+            if !lower.is_empty() && lower != "identity" {
+                is_encoded = true;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value;
+        }
+        headers.push((name.to_string(), value.to_string()));
+    }
+
+    if is_encoded || !is_redactable_content_type(content_type) || status_has_no_body(status_line) {
+        client
+            .write_all(&buf)
+            .map_err(|e| format!("failed forwarding passthrough response headers: {e}"))?;
+        io::copy(upstream, client)
+            .map_err(|e| format!("failed streaming passthrough response: {e}"))?;
+        let _ = client.flush();
+        return Ok(0);
+    }
+
+    let leftover = buf[header_end + 4..].to_vec();
+    let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
+    let mut reader = BufReader::new(Cursor::new(leftover).chain(upstream));
+    let mut total_redactions = 0usize;
+
+    if is_chunked {
+        let out_head = build_response_headers(status_line, &headers, None, true);
+        client
+            .write_all(&out_head)
+            .map_err(|e| format!("failed writing chunked response headers: {e}"))?;
+        let _ = client.flush();
+
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut line_buf)
+                .map_err(|e| format!("failed reading chunk size line: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let size_line = String::from_utf8_lossy(&line_buf);
+            let hex_part = size_line
+                .trim_end_matches(&['\r', '\n'][..])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                client
+                    .write_all(&line_buf)
+                    .map_err(|e| format!("failed forwarding invalid chunk line: {e}"))?;
+                io::copy(&mut reader, client)
+                    .map_err(|e| format!("failed streaming remainder of response: {e}"))?;
+                break;
+            };
+            if chunk_len == 0 {
+                loop {
+                    line_buf.clear();
+                    let tn = reader
+                        .read_until(b'\n', &mut line_buf)
+                        .map_err(|e| format!("failed reading chunk trailer: {e}"))?;
+                    if tn == 0 || line_buf == b"\r\n" || line_buf == b"\n" {
+                        break;
+                    }
+                }
+                client
+                    .write_all(b"0\r\n\r\n")
+                    .map_err(|e| format!("failed writing terminating chunk: {e}"))?;
+                let _ = client.flush();
+                break;
+            }
+            if chunk_len > MAX_BODY_BYTES {
+                return Err(String::from("upstream chunk exceeds maximum allowed size"));
+            }
+
+            let mut data = vec![0u8; chunk_len];
+            reader
+                .read_exact(&mut data)
+                .map_err(|e| format!("failed reading chunk payload: {e}"))?;
+            let mut crlf = [0u8; 1];
+            let read_end = reader
+                .read(&mut crlf)
+                .map_err(|e| format!("failed reading chunk delimiter: {e}"))?;
+            if read_end == 1 && crlf[0] == b'\r' {
+                let mut lf = [0u8; 1];
+                let _ = reader.read(&mut lf);
+            }
+
+            let out_bytes = match std::str::from_utf8(&data) {
+                Ok(text) => {
+                    let red = redact::redact(text);
+                    total_redactions += red.count;
+                    red.text.into_bytes()
+                }
+                Err(_) => data,
+            };
+
+            let chunk_header = format!("{:x}\r\n", out_bytes.len());
+            client
+                .write_all(chunk_header.as_bytes())
+                .and_then(|()| client.write_all(&out_bytes))
+                .and_then(|()| client.write_all(b"\r\n"))
+                .map_err(|e| format!("failed writing redacted chunk: {e}"))?;
+            let _ = client.flush();
+        }
+        return Ok(total_redactions);
+    }
+
+    if let Some(len) = content_length
+        && len <= MAX_BODY_BYTES
+    {
+        let mut body = Vec::with_capacity(len);
+        (&mut reader)
+            .take(len as u64)
+            .read_to_end(&mut body)
+            .map_err(|e| format!("failed reading response body: {e}"))?;
+
+        let out_body = match std::str::from_utf8(&body) {
+            Ok(text) => {
+                let red = redact::redact(text);
+                total_redactions += red.count;
+                red.text.into_bytes()
+            }
+            Err(_) => body,
+        };
+
+        let out_head = build_response_headers(status_line, &headers, Some(out_body.len()), false);
+        client
+            .write_all(&out_head)
+            .and_then(|()| client.write_all(&out_body))
+            .map_err(|e| format!("failed writing redacted response: {e}"))?;
+        let _ = client.flush();
+        return Ok(total_redactions);
+    }
+
+    if is_sse {
+        let out_head = build_response_headers(status_line, &headers, None, false);
+        client
+            .write_all(&out_head)
+            .map_err(|e| format!("failed writing SSE response headers: {e}"))?;
+        let _ = client.flush();
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("failed reading SSE line: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let red = redact::redact(&line);
+            total_redactions += red.count;
+            client
+                .write_all(red.text.as_bytes())
+                .map_err(|e| format!("failed writing redacted SSE line: {e}"))?;
+            let _ = client.flush();
+        }
+        return Ok(total_redactions);
+    }
+
+    let mut body = Vec::new();
+    (&mut reader)
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("failed reading response body: {e}"))?;
+
+    if body.len() <= MAX_BODY_BYTES {
+        let out_body = match std::str::from_utf8(&body) {
+            Ok(text) => {
+                let red = redact::redact(text);
+                total_redactions += red.count;
+                red.text.into_bytes()
+            }
+            Err(_) => body,
+        };
+        let out_head = build_response_headers(status_line, &headers, Some(out_body.len()), false);
+        client
+            .write_all(&out_head)
+            .and_then(|()| client.write_all(&out_body))
+            .map_err(|e| format!("failed writing redacted response: {e}"))?;
+        let _ = client.flush();
+        Ok(total_redactions)
+    } else {
+        let out_head = build_response_headers(status_line, &headers, None, false);
+        client
+            .write_all(&out_head)
+            .and_then(|()| client.write_all(&body))
+            .map_err(|e| format!("failed forwarding large response: {e}"))?;
+        io::copy(&mut reader, client)
+            .map_err(|e| format!("failed streaming remainder of large response: {e}"))?;
+        let _ = client.flush();
+        Ok(0)
+    }
 }
 
 pub fn handle_connection(mut client: TcpStream, config: &ProxyConfig) -> Result<(), String> {
@@ -136,8 +470,15 @@ pub fn handle_connection(mut client: TcpStream, config: &ProxyConfig) -> Result<
         .map_err(|e| format!("failed writing to upstream: {e}"))?;
     let _ = upstream.flush();
 
-    io::copy(&mut upstream, &mut client)
-        .map_err(|e| format!("failed streaming upstream response: {e}"))?;
-    let _ = client.flush();
+    if config.redact_response {
+        let resp_redactions = forward_redacted_response(&mut upstream, &mut client)?;
+        if resp_redactions > 0 {
+            eprintln!("response redactions={resp_redactions}");
+        }
+    } else {
+        io::copy(&mut upstream, &mut client)
+            .map_err(|e| format!("failed streaming upstream response: {e}"))?;
+        let _ = client.flush();
+    }
     Ok(())
 }

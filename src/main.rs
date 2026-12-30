@@ -132,10 +132,11 @@ fn main() {
             upstream,
             mode,
             threshold,
+            redact_response,
         } => match TcpListener::bind(&listen) {
             Ok(listener) => {
                 eprintln!(
-                    "guardrail-rs proxy listening on http://{listen} -> http://{} (mode={mode:?}, threshold={threshold})",
+                    "guardrail-rs proxy listening on http://{listen} -> http://{} (mode={mode:?}, threshold={threshold}, redact_response={redact_response})",
                     upstream.connect_addr()
                 );
                 if let Err(err) = serve(
@@ -144,6 +145,7 @@ fn main() {
                         upstream,
                         mode,
                         threshold,
+                        redact_response,
                     },
                 ) {
                     eprintln!("error: {err}");
